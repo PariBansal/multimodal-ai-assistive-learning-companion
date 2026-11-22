@@ -7,6 +7,19 @@ def test_txt_parser_normalizes_line_endings():
     assert metadata["parser"] == "utf-8"
 
 
+def test_docx_parser_extracts_paragraph_text():
+    from io import BytesIO
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph("A durable learning record")
+    output = BytesIO()
+    document.save(output)
+    text, metadata = extract_text("lesson.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", output.getvalue())
+    assert text == "A durable learning record"
+    assert metadata["parser"] == "python-docx"
+
+
 def test_unknown_document_type_is_rejected():
     try:
         extract_text("script.exe", "application/octet-stream", b"no")

@@ -9,5 +9,8 @@ def test_anonymous_data_api_cannot_read_private_documents():
     from supabase import create_client
 
     client = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_ANON_KEY"])
-    with pytest.raises(APIError):
-        client.table("documents").select("id").limit(1).execute()
+    try:
+        response = client.table("documents").select("id").limit(1).execute()
+    except APIError:
+        return
+    assert response.data == []

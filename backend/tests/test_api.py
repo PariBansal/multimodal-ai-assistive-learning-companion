@@ -15,6 +15,19 @@ def test_health_reports_configured_mode_without_claiming_live_provider():
 def test_private_routes_reject_missing_bearer_token():
     response = TestClient(main.app).get("/conversations")
     assert response.status_code == 401
+    assert TestClient(main.app).post("/chat", json={"question": "Explain this concept."}).status_code == 401
+
+
+def test_job_lookup_is_scoped_to_authenticated_user(monkeypatch):
+    seen = []
+    monkeypatch.setattr(main, "get_owned_job", lambda user_id, job_id: seen.append((user_id, job_id)) or None)
+    main.app.dependency_overrides[main.current_user] = lambda: {"id": "owner-1", "email": "owner@example.test"}
+    try:
+        response = TestClient(main.app).get("/jobs/guessed-job-id")
+        assert response.status_code == 404
+        assert seen == [("owner-1", "guessed-job-id")]
+    finally:
+        main.app.dependency_overrides.clear()
 
 
 def test_invalid_bearer_token_is_rejected(monkeypatch):
