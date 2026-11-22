@@ -13,7 +13,7 @@ from app.services.parsers import extract_text
 from app.services.jobs import enqueue, dedupe_text, get_owned_job, retry_failed, signed_audio_url
 from app.services.embeddings import embed_many
 from app.services.store import admin_client, verify_user
-from app.services.text import chunk_text, cosine, lexical_relevance
+from app.services.text import citation_excerpt, clean_retrieval_passage, chunk_text, cosine, lexical_relevance
 
 app = FastAPI(title="LumenLearn AI Services", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
@@ -557,20 +557,34 @@ def chat(payload: ChatRequest, user: dict = Depends(current_user)):
             raise HTTPException(status_code=404, detail="No selected documents were found.")
         chunk_query = chunk_query.in_("document_id", allowed)
     rows = chunk_query.limit(1000).execute().data or []
-    compatible_rows = [row for row in rows if row["metadata"].get("embedding_mode") == query_embedding_mode]
+    compatible_rows = []
+    seen_passages = set()
+    for row in rows:
+        if row["metadata"].get("embedding_mode") != query_embedding_mode:
+            continue
+        passage = clean_retrieval_passage(row["content"])
+        if not passage:
+            continue
+        filename = row["metadata"].get("filename", "Learning material")
+        passage_key = (filename, passage)
+        if passage_key in seen_passages:
+            continue
+        seen_passages.add(passage_key)
+        compatible_rows.append({**row, "retrieval_content": passage})
     if query_embedding_mode == "hashed-lexical-offline":
-        ranked = sorted(((lexical_relevance(payload.question, row["content"]), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
-        minimum_score = 0.0
+        corpus = [row["retrieval_content"] for row in compatible_rows]
+        ranked = sorted(((lexical_relevance(payload.question, row["retrieval_content"], corpus), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
+        minimum_score = 0.35
     else:
         ranked = sorted(((cosine(query_vector, row["embedding"] or []), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
         minimum_score = 0.25
     hits = [(score, row) for score, row in ranked[:4] if score > minimum_score]
-    citations = [{"document_id": row["document_id"], "chunk_id": row["id"], "filename": row["metadata"].get("filename", "Learning material"), "excerpt": row["content"][:450], "score": round(score, 4)} for score, row in hits]
+    citations = [{"document_id": row["document_id"], "chunk_id": row["id"], "filename": row["metadata"].get("filename", "Learning material"), "excerpt": citation_excerpt(row["retrieval_content"], payload.question), "score": round(score, 4)} for score, row in hits]
     history = db.table("messages").select("role,content").eq("conversation_id", conversation_id).eq("user_id", owner).order("created_at", desc=True).limit(8).execute().data or []
     prior_messages = [{"role": row["role"], "content": row["content"]} for row in reversed(history)]
     db.table("messages").insert({"conversation_id": conversation_id, "user_id": owner, "role": "user", "content": payload.question}).execute()
     if hits and settings.openai_api_key:
-        context = "\n\n".join(f"[{i + 1}] {row['content']}" for i, (_, row) in enumerate(hits))
+        context = "\n\n".join(f"[{i + 1}] {row['retrieval_content']}" for i, (_, row) in enumerate(hits))
         try:
             completion = OpenAI(api_key=settings.openai_api_key).chat.completions.create(model=settings.openai_model, temperature=0.2, messages=[{"role": "system", "content": "You are a careful study tutor. Answer only using the provided excerpts. If they do not support an answer, say so. Cite supporting excerpt markers like [1]. Do not invent citations."}, *prior_messages, {"role": "user", "content": f"Question: {payload.question}\n\nExcerpts:\n{context}"}])
             answer = completion.choices[0].message.content or "The available material did not produce an answer."
@@ -579,7 +593,7 @@ def chat(payload: ChatRequest, user: dict = Depends(current_user)):
             answer = "The configured AI provider is temporarily unavailable. Retrieved source excerpts are shown below; I have not generated an answer."
             mode = "retrieval-only-fallback"
     elif hits:
-        answer = "Development mode: I retrieved the closest passages below. No language model is configured, so these excerpts are not a generated answer."
+        answer = "Development retrieval only: OPENAI_API_KEY is not configured on the backend, so this is not an AI-generated answer. The matching source passages are shown below."
         mode = "retrieval-only-development"
     else:
         answer = "I couldn't find a matching passage in your processed materials. Try adding or processing a document that covers this topic."

@@ -1,4 +1,4 @@
-from app.services.text import chunk_text, cosine, lexical_relevance, local_embedding, normalize_text
+from app.services.text import citation_excerpt, clean_retrieval_passage, chunk_text, cosine, lexical_relevance, local_embedding, normalize_text
 from app.research.metrics import ndcg_at_k, precision_at_k, recall_at_k, reciprocal_rank, token_overlap_faithfulness, word_error_rate, quiz_improvement
 
 
@@ -24,6 +24,23 @@ def test_offline_retrieval_ignores_question_stop_words_and_requires_topic_overla
     passage = "Photosynthesis converts light into chemical energy in plants."
     assert lexical_relevance("What is photosynthesis?", passage) == 1
     assert lexical_relevance("How is it done?", passage) == 0
+    unrelated_context = "This process converts the text into a binary representation."
+    corpus = [unrelated_context, "Natural language processing studies human language."]
+    assert lexical_relevance("How does photosynthesis convert sunlight into sugar?", unrelated_context, corpus) < 0.35
+
+
+def test_retrieval_removes_contents_noise_and_selects_a_relevant_citation_excerpt():
+    contents = "Table of Contents\n1. Natural Language Processing .................. 4\n"
+    chapter = "Natural language processing studies how computers analyze human language. " * 12
+    cleaned = clean_retrieval_passage(contents + "\n" + chapter)
+    assert "Table of Contents" not in cleaned
+    assert ".................." not in cleaned
+    assert "computers analyze human language" in cleaned
+    passage = "Background material about language. " * 24 + "Transformers use self-attention to represent each word using its surrounding context. "
+    excerpt = citation_excerpt(passage, "How do transformers use self-attention?")
+    assert len(excerpt) <= 450
+    assert "self-attention" in excerpt
+    assert excerpt in passage
 
 
 def test_retrieval_metrics():

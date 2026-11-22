@@ -1,8 +1,8 @@
 import re
 from collections import Counter
-from math import sqrt
+from math import log, sqrt
 
-STOP_WORDS = {"a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who", "why", "with", "you"}
+STOP_WORDS = {"a", "about", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could", "did", "do", "does", "for", "from", "give", "help", "how", "i", "in", "is", "it", "of", "on", "or", "please", "should", "tell", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who", "why", "with", "would", "you"}
 
 
 def normalize_text(text: str) -> str:
@@ -48,9 +48,41 @@ def cosine(left: list[float], right: list[float]) -> float:
     return sum(a * b for a, b in zip(left, right))
 
 
-def lexical_relevance(query: str, passage: str) -> float:
+def clean_retrieval_passage(text: str) -> str:
+    lines = [
+        line for line in text.splitlines()
+        if "table of contents" not in line.lower()
+        and not re.search(r"\.{3,}", line)
+    ]
+    cleaned = normalize_text("\n".join(lines))
+    return cleaned if len(re.findall(r"[a-z]{2,}", cleaned.lower())) >= 20 else ""
+
+
+def lexical_relevance(query: str, passage: str, corpus: list[str] | None = None) -> float:
     query_terms = {term for term in re.findall(r"[a-z0-9]+", query.lower()) if len(term) > 2 and term not in STOP_WORDS}
     if not query_terms:
         return 0.0
     passage_terms = set(re.findall(r"[a-z0-9]+", passage.lower()))
-    return len(query_terms & passage_terms) / len(query_terms)
+    if not corpus:
+        return len(query_terms & passage_terms) / len(query_terms)
+    tokenized_corpus = [set(re.findall(r"[a-z0-9]+", item.lower())) for item in corpus]
+    weights = {term: log((len(tokenized_corpus) + 1) / (sum(term in tokens for tokens in tokenized_corpus) + 1)) + 1 for term in query_terms}
+    total_weight = sum(weights.values())
+    return sum(weights[term] for term in query_terms if term in passage_terms) / total_weight
+
+
+def citation_excerpt(passage: str, query: str, limit: int = 450) -> str:
+    if len(passage) <= limit:
+        return passage
+    terms = {term for term in re.findall(r"[a-z0-9]+", query.lower()) if len(term) > 2 and term not in STOP_WORDS}
+    positions = [match.start() for match in re.finditer(r"[a-z0-9]+", passage.lower()) if match.group() in terms]
+    if not positions:
+        return passage[:limit].rsplit(" ", 1)[0]
+    candidates = []
+    for position in positions:
+        start = max(0, min(position - limit // 3, len(passage) - limit))
+        while start > 0 and not passage[start - 1].isspace():
+            start += 1
+        excerpt = passage[start:start + limit].strip()
+        candidates.append((lexical_relevance(query, excerpt), excerpt))
+    return max(candidates, key=lambda candidate: candidate[0])[1].rsplit(" ", 1)[0]
