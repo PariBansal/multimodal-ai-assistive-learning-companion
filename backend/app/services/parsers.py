@@ -37,4 +37,4 @@ def extract_text(filename: str, content_type: str, body: bytes) -> tuple[str, di
             return normalize_text(result.text), {"parser": "openai-whisper-1", "modality": "audio"}
         except Exception as exc:
             raise RuntimeError("The configured speech transcription provider failed.") from exc
-    raise ValueError("Supported formats: PDF, DOCX, TXT, PNG, JPG, JPEG.")
+    raise ValueError("Supported formats: PDF, DOCX, TXT, PNG/JPG/WEBP, and configured MP3/WAV/M4A/OGG/WEBM audio.")

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.services.parsers import extract_text
+from app.services.jobs import enqueue, dedupe_text, get_owned_job, retry_failed, signed_audio_url
 from app.services.embeddings import embed_many
 from app.services.store import admin_client, verify_user
 from app.services.text import chunk_text, cosine
@@ -40,6 +41,40 @@ class CourseCreate(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     description: str = Field(default="", max_length=2000)
     published: bool = False
+
+
+class CourseEdit(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    published: bool | None = None
+
+
+class CourseProgressInput(BaseModel):
+    progress: int = Field(ge=0, le=100)
+
+
+class EnrollmentInput(BaseModel):
+    student_id: str
+
+
+class AssignmentCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+    description: str = Field(default="", max_length=5000)
+    due_at: datetime | None = None
+    points: int = Field(default=100, ge=1, le=10000)
+
+
+class MaterialLink(BaseModel):
+    document_id: str
+
+
+class SubmissionInput(BaseModel):
+    content: str = Field(min_length=1, max_length=30000)
+
+
+class GradeInput(BaseModel):
+    score: float = Field(ge=0)
+    feedback: str = Field(default="", max_length=10000)
 
 
 class TopicCreate(BaseModel):
@@ -80,6 +115,10 @@ class StudyEventInput(BaseModel):
     outcome: dict = Field(default_factory=dict)
 
 
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
 class GenerateRequest(BaseModel):
     source_text: str = Field(min_length=30, max_length=30000)
     kind: str = Field(pattern="^(summary|flashcards|quiz|notes|concepts)$")
@@ -113,14 +152,257 @@ def create_course(payload: CourseCreate, user: dict = Depends(current_user)):
     return result.data[0]
 
 
+@app.get("/courses/{course_id}/topics")
+def get_course_topics(course_id: str, user: dict = Depends(current_user)):
+    db = admin_client()
+    accessible_course(db, course_id, user)
+    return db.table("course_topics").select("*").eq("course_id", course_id).order("position").execute().data
+
+
 @app.post("/courses/{course_id}/topics")
 def add_course_topic(course_id: str, payload: TopicCreate, user: dict = Depends(current_user)):
     require_role(user["id"], {"teacher", "admin"})
     db = admin_client()
-    course = db.table("courses").select("id").eq("id", course_id).eq("teacher_id", user["id"]).maybe_single().execute().data
-    if not course:
+    course_query = db.table("courses").select("id").eq("id", course_id)
+    if require_role(user["id"], {"teacher", "admin"}) != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
         raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
     return db.table("course_topics").insert({"course_id": course_id, **payload.model_dump()}).execute().data[0]
+
+
+def accessible_course(db, course_id: str, user: dict) -> dict:
+    course = db.table("courses").select("*").eq("id", course_id).maybe_single().execute().data
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found.")
+    role = require_role(user["id"], {"student", "teacher", "admin"})
+    if role == "admin" or (role == "teacher" and course["teacher_id"] == user["id"]):
+        return course
+    enrollment = db.table("enrollments").select("course_id").eq("course_id", course_id).eq("student_id", user["id"]).maybe_single().execute().data
+    if not enrollment:
+        raise HTTPException(status_code=403, detail="Enroll in this course to access its learning materials.")
+    return course
+
+
+@app.patch("/courses/{course_id}")
+def edit_course(course_id: str, payload: CourseEdit, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    query = db.table("courses").update({**payload.model_dump(exclude_unset=True), "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", course_id)
+    if role != "admin":
+        query = query.eq("teacher_id", user["id"])
+    result = query.execute().data
+    if not result:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    return result[0]
+
+
+@app.delete("/courses/{course_id}")
+def delete_course(course_id: str, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    query = admin_client().table("courses").delete().eq("id", course_id)
+    if role != "admin":
+        query = query.eq("teacher_id", user["id"])
+    result = query.execute().data
+    if not result:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    return {"deleted": True}
+
+
+@app.post("/courses/{course_id}/enroll")
+def enroll_in_course(course_id: str, user: dict = Depends(current_user)):
+    if require_role(user["id"], {"student"}) != "student":
+        raise HTTPException(status_code=403, detail="Student accounts only.")
+    db = admin_client()
+    course = db.table("courses").select("id,published").eq("id", course_id).maybe_single().execute().data
+    if not course or not course["published"]:
+        raise HTTPException(status_code=404, detail="Published course not found.")
+    result = db.table("enrollments").upsert({"course_id": course_id, "student_id": user["id"]}, on_conflict="course_id,student_id").execute().data
+    return result[0]
+
+
+@app.post("/courses/{course_id}/progress")
+def update_enrollment_progress(course_id: str, payload: CourseProgressInput, user: dict = Depends(current_user)):
+    db = admin_client()
+    enrollment = db.table("enrollments").update({"progress": payload.progress}).eq("course_id", course_id).eq("student_id", user["id"]).execute().data
+    if not enrollment:
+        raise HTTPException(status_code=404, detail="Enrollment not found.")
+    return enrollment[0]
+
+
+@app.get("/enrollments/mine")
+def my_enrollments(user: dict = Depends(current_user)):
+    rows = admin_client().table("enrollments").select("course_id,progress,enrolled_at").eq("student_id", user["id"]).order("enrolled_at", desc=True).execute().data or []
+    db = admin_client()
+    return [{**row, "course": db.table("courses").select("id,title,description,teacher_id").eq("id", row["course_id"]).maybe_single().execute().data} for row in rows]
+
+
+@app.get("/courses/{course_id}/enrollments")
+def course_enrollments(course_id: str, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    query = db.table("enrollments").select("course_id,student_id,progress,enrolled_at").eq("course_id", course_id)
+    if role != "admin":
+        course = db.table("courses").select("id").eq("id", course_id).eq("teacher_id", user["id"]).maybe_single().execute().data
+        if not course:
+            raise HTTPException(status_code=404, detail="Course not found.")
+    return query.order("enrolled_at").execute().data
+
+
+@app.get("/courses/{course_id}/materials")
+def list_course_materials(course_id: str, user: dict = Depends(current_user)):
+    db = admin_client()
+    accessible_course(db, course_id, user)
+    links = db.table("course_materials").select("document_id,created_at").eq("course_id", course_id).execute().data or []
+    if not links:
+        return []
+    documents = db.table("documents").select("id,original_name,mime_type,size_bytes,status,modality,created_at").in_("id", [row["document_id"] for row in links]).execute().data or []
+    return documents
+
+
+@app.post("/courses/{course_id}/materials")
+def link_course_material(course_id: str, payload: MaterialLink, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    course_query = db.table("courses").select("id").eq("id", course_id)
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    document = db.table("documents").select("id").eq("id", payload.document_id).eq("user_id", user["id"]).maybe_single().execute().data
+    if not document:
+        raise HTTPException(status_code=404, detail="Upload a document to your own library before linking it.")
+    return db.table("course_materials").upsert({"course_id": course_id, "document_id": payload.document_id, "teacher_id": user["id"]}, on_conflict="course_id,document_id").execute().data[0]
+
+
+@app.get("/courses/{course_id}/materials/{document_id}/url")
+def course_material_url(course_id: str, document_id: str, user: dict = Depends(current_user)):
+    db = admin_client()
+    accessible_course(db, course_id, user)
+    link = db.table("course_materials").select("document_id").eq("course_id", course_id).eq("document_id", document_id).maybe_single().execute().data
+    if not link:
+        raise HTTPException(status_code=404, detail="Course material not found.")
+    document = db.table("documents").select("storage_path,original_name").eq("id", document_id).maybe_single().execute().data
+    signed = db.storage.from_("learning-materials").create_signed_url(document["storage_path"], 300)
+    return {"filename": document["original_name"], "url": signed.get("signedURL") or signed.get("signedUrl") or ""}
+
+
+@app.delete("/courses/{course_id}/enrollments/{student_id}")
+def remove_course_enrollment(course_id: str, student_id: str, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    course_query = db.table("courses").select("id").eq("id", course_id)
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    db.table("enrollments").delete().eq("course_id", course_id).eq("student_id", student_id).execute()
+    return {"removed": True}
+
+
+@app.post("/courses/{course_id}/assignments")
+def create_assignment(course_id: str, payload: AssignmentCreate, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    course_query = db.table("courses").select("id").eq("id", course_id)
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    return db.table("assignments").insert({"course_id": course_id, "teacher_id": user["id"], **payload.model_dump()}).execute().data[0]
+
+
+@app.get("/courses/{course_id}/assignments")
+def list_course_assignments(course_id: str, user: dict = Depends(current_user)):
+    db = admin_client()
+    accessible_course(db, course_id, user)
+    return db.table("assignments").select("*").eq("course_id", course_id).order("created_at", desc=True).execute().data
+
+
+@app.get("/assignments/mine")
+def my_assignments(user: dict = Depends(current_user)):
+    db = admin_client()
+    enrollments = db.table("enrollments").select("course_id").eq("student_id", user["id"]).execute().data or []
+    course_ids = [row["course_id"] for row in enrollments]
+    if not course_ids:
+        return []
+    assignments = db.table("assignments").select("*").in_("course_id", course_ids).order("due_at").execute().data or []
+    submissions = db.table("submissions").select("assignment_id,status,score,feedback,submitted_at").eq("student_id", user["id"]).execute().data or []
+    by_assignment = {row["assignment_id"]: row for row in submissions}
+    return [{**item, "submission": by_assignment.get(item["id"])} for item in assignments]
+
+
+@app.post("/assignments/{assignment_id}/submissions")
+def submit_assignment(assignment_id: str, payload: SubmissionInput, user: dict = Depends(current_user)):
+    db = admin_client()
+    assignment = db.table("assignments").select("id,course_id,due_at").eq("id", assignment_id).maybe_single().execute().data
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found.")
+    accessible_course(db, assignment["course_id"], user)
+    if assignment["due_at"] and datetime.fromisoformat(assignment["due_at"].replace("Z", "+00:00")) < datetime.now(timezone.utc):
+        raise HTTPException(status_code=409, detail="The assignment deadline has passed.")
+    prior = db.table("submissions").select("status").eq("assignment_id", assignment_id).eq("student_id", user["id"]).maybe_single().execute().data
+    if prior and prior["status"] == "graded":
+        raise HTTPException(status_code=409, detail="A graded submission cannot be replaced.")
+    result = db.table("submissions").upsert({"assignment_id": assignment_id, "student_id": user["id"], "content": payload.content, "status": "submitted", "score": None, "feedback": None, "submitted_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat()}, on_conflict="assignment_id,student_id").execute().data
+    return result[0]
+
+
+@app.get("/courses/{course_id}/submissions")
+def review_submissions(course_id: str, assignment_id: str | None = None, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    course_query = db.table("courses").select("id").eq("id", course_id)
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    assignments = db.table("assignments").select("id").eq("course_id", course_id).execute().data or []
+    ids = [row["id"] for row in assignments]
+    if assignment_id and assignment_id not in ids:
+        raise HTTPException(status_code=404, detail="Assignment not found in this course.")
+    if assignment_id:
+        ids = [assignment_id]
+    if not ids:
+        return []
+    return db.table("submissions").select("*").in_("assignment_id", ids).order("submitted_at", desc=True).execute().data
+
+
+@app.patch("/submissions/{submission_id}/grade")
+def grade_submission(submission_id: str, payload: GradeInput, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    submission = db.table("submissions").select("id,assignment_id").eq("id", submission_id).maybe_single().execute().data
+    if not submission:
+        raise HTTPException(status_code=404, detail="Submission not found.")
+    assignment = db.table("assignments").select("id,course_id,points").eq("id", submission["assignment_id"]).maybe_single().execute().data
+    course_query = db.table("courses").select("id").eq("id", assignment["course_id"])
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    if not course_query.maybe_single().execute().data:
+        raise HTTPException(status_code=404, detail="Submission is not for a course you manage.")
+    if payload.score > assignment["points"]:
+        raise HTTPException(status_code=422, detail="Score cannot exceed the assignment points.")
+    result = db.table("submissions").update({"score": payload.score, "feedback": payload.feedback, "status": "graded", "graded_at": datetime.now(timezone.utc).isoformat(), "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", submission_id).execute().data
+    return result[0]
+
+
+@app.get("/courses/{course_id}/analytics")
+def teacher_course_analytics(course_id: str, user: dict = Depends(current_user)):
+    role = require_role(user["id"], {"teacher", "admin"})
+    db = admin_client()
+    course_query = db.table("courses").select("id,title").eq("id", course_id)
+    if role != "admin":
+        course_query = course_query.eq("teacher_id", user["id"])
+    course = course_query.maybe_single().execute().data
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found or not owned by this teacher.")
+    enrollments = db.table("enrollments").select("student_id,progress").eq("course_id", course_id).execute().data or []
+    assignments = db.table("assignments").select("id,points").eq("course_id", course_id).execute().data or []
+    assignment_ids = [row["id"] for row in assignments]
+    submissions = db.table("submissions").select("student_id,assignment_id,score,status").in_("assignment_id", assignment_ids).execute().data if assignment_ids else []
+    graded = [row for row in (submissions or []) if row["score"] is not None]
+    return {"course": course, "enrollment_count": len(enrollments), "average_progress": round(sum(row["progress"] for row in enrollments) / len(enrollments), 1) if enrollments else None, "assignment_count": len(assignments), "submission_count": len(submissions or []), "graded_count": len(graded), "average_assignment_score": round(sum(float(row["score"]) for row in graded) / len(graded), 1) if graded else None}
 
 
 @app.get("/admin/users")
@@ -162,25 +444,71 @@ def upload_document(file: UploadFile = File(...), user: dict = Depends(current_u
 @app.post("/documents/process")
 def process_document(payload: ProcessRequest, user: dict = Depends(current_user)):
     db = admin_client()
-    found = db.table("documents").select("*").eq("id", payload.document_id).eq("user_id", user["id"]).maybe_single().execute().data
-    if not found:
+    document = db.table("documents").select("id").eq("id", payload.document_id).eq("user_id", user["id"]).maybe_single().execute().data
+    if not document:
         raise HTTPException(status_code=404, detail="Document not found.")
+    job = enqueue(user["id"], "document_process", {"document_id": payload.document_id}, f"document:{payload.document_id}")
     db.table("documents").update({"status": "processing", "error_message": None, "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", payload.document_id).eq("user_id", user["id"]).execute()
-    try:
-        raw = db.storage.from_("learning-materials").download(found["storage_path"])
-        text, metadata = extract_text(found["original_name"], found["mime_type"], raw)
-        chunks = chunk_text(text)
-        if not chunks:
-            raise ValueError("No readable text was extracted from this file.")
-        db.table("document_chunks").delete().eq("document_id", payload.document_id).eq("user_id", user["id"]).execute()
-        vectors, embedding_mode = embed_many(chunks)
-        rows = [{"document_id": payload.document_id, "user_id": user["id"], "chunk_index": i, "content": content, "embedding": vectors[i], "metadata": {"filename": found["original_name"], "embedding_mode": embedding_mode, **metadata}} for i, content in enumerate(chunks)]
-        db.table("document_chunks").insert(rows).execute()
-        db.table("documents").update({"status": "ready", "extracted_text": text, "metadata": metadata, "error_message": None, "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", payload.document_id).eq("user_id", user["id"]).execute()
-        return {"document_id": payload.document_id, "status": "ready", "characters": len(text), "chunks": len(chunks), "embedding_mode": embedding_mode}
-    except Exception as exc:
-        db.table("documents").update({"status": "failed", "error_message": str(exc)[:500], "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", payload.document_id).eq("user_id", user["id"]).execute()
-        raise HTTPException(status_code=422, detail="Document processing failed. Check document status and service configuration.") from exc
+    return {"job_id": job["id"], "status": job["status"]}
+
+
+@app.get("/jobs/{job_id}")
+def job_status(job_id: str, user: dict = Depends(current_user)):
+    job = get_owned_job(user["id"], job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    result = job.get("result") or {}
+    if job["status"] == "completed" and result.get("storage_path"):
+        result = {**result, "audio_url": signed_audio_url(result["storage_path"])}
+    return {"id": job["id"], "job_type": job["job_type"], "status": job["status"], "attempts": job["attempts"], "max_attempts": job["max_attempts"], "error_message": job["error_message"], "result": result}
+
+
+@app.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str, user: dict = Depends(current_user)):
+    job = get_owned_job(user["id"], job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job["status"] != "failed":
+        raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
+    retried = retry_failed(job)
+    return {"id": retried["id"], "status": retried["status"]}
+
+
+@app.post("/admin/jobs/{job_id}/retry")
+def admin_retry_job(job_id: str, user: dict = Depends(current_user)):
+    require_role(user["id"], {"admin"})
+    job = admin_client().table("processing_jobs").select("*").eq("id", job_id).maybe_single().execute().data
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if job["status"] != "failed":
+        raise HTTPException(status_code=409, detail="Only failed jobs can be retried.")
+    result = retry_failed(job)
+    return {"id": result["id"], "status": result["status"]}
+
+
+@app.get("/admin/analytics")
+def admin_analytics(user: dict = Depends(current_user)):
+    require_role(user["id"], {"admin"})
+    db = admin_client()
+    tables = ("profiles", "courses", "enrollments", "documents", "assignments", "submissions", "processing_jobs")
+    counts = {}
+    for table in tables:
+        counts[table] = db.table(table).select("id", count="exact", head=True).execute().count or 0
+    return {"counts": counts}
+
+
+@app.get("/admin/jobs")
+def admin_jobs(user: dict = Depends(current_user)):
+    require_role(user["id"], {"admin"})
+    return admin_client().table("processing_jobs").select("id,user_id,job_type,status,attempts,max_attempts,error_message,created_at,updated_at").order("created_at", desc=True).limit(200).execute().data
+
+
+@app.post("/tts")
+def enqueue_speech(payload: SpeechRequest, user: dict = Depends(current_user)):
+    if not settings.openai_api_key:
+        raise HTTPException(status_code=503, detail="Hosted speech is not configured; use the accessible browser speech fallback.")
+    job = enqueue(user["id"], "text_to_speech", {"text": payload.text}, f"tts:{dedupe_text(payload.text)}")
+    return {"job_id": job["id"], "status": job["status"]}
 
 
 @app.post("/images/analyze")
@@ -270,29 +598,9 @@ def messages(conversation_id: str, user: dict = Depends(current_user)):
 
 @app.post("/study/generate")
 def generate_study_material(payload: GenerateRequest, user: dict = Depends(current_user)):
-    sentences = [part.strip() for part in payload.source_text.replace("\n", " ").split(". ") if len(part.strip()) > 35]
-    if not sentences:
-        raise HTTPException(status_code=422, detail="The supplied text is too short to generate study material.")
-    if settings.openai_api_key:
-        try:
-            response = OpenAI(api_key=settings.openai_api_key).chat.completions.create(model=settings.openai_model, response_format={"type": "json_object"}, messages=[{"role": "system", "content": "Generate educational study materials only from source text. Return JSON matching the requested kind. Do not add unsupported facts."}, {"role": "user", "content": f"Kind: {payload.kind}; topic: {payload.topic}\nSource:\n{payload.source_text[:20000]}"}])
-            output = response.choices[0].message.content or "{}"
-            record = admin_client().table("learning_items").insert({"user_id": user["id"], "kind": payload.kind if payload.kind in {"flashcards", "quiz"} else "note", "title": f"{payload.kind.title()}: {payload.topic or "Study material"}", "detail": output, "metadata": {"generated": True, "mode": "openai", "topic": payload.topic}}).execute().data[0]
-            return {"mode": "openai", "kind": payload.kind, "content": output, "saved_item_id": record["id"]}
-        except Exception:
-            pass
-    if payload.kind == "summary":
-        content = {"summary": " ".join(sentences[:5])}
-    elif payload.kind == "concepts":
-        content = {"concepts": sentences[:8]}
-    elif payload.kind == "flashcards":
-        content = {"cards": [{"front": f"Explain: {sentence[:90]}", "back": sentence} for sentence in sentences[:8]], "mode": "extractive practice prompts; no generative model configured"}
-    elif payload.kind == "quiz":
-        content = {"questions": [{"type": "short_answer", "question": f"In your own words, explain: {sentence[:120]}", "answer_key": sentence} for sentence in sentences[:6]], "mode": "source-derived practice prompts; review before assigning"}
-    else:
-        content = {"notes": sentences[:10]}
-    record = admin_client().table("learning_items").insert({"user_id": user["id"], "kind": payload.kind if payload.kind in {"flashcards", "quiz"} else "note", "title": f"{payload.kind.title()}: {payload.topic or "Study material"}", "detail": json.dumps(content), "metadata": {"generated": True, "mode": "extractive-development", "topic": payload.topic}}).execute().data[0]
-    return {"mode": "extractive-development", "kind": payload.kind, "content": content, "saved_item_id": record["id"]}
+    key = dedupe_text(payload.kind, payload.topic, payload.source_text)
+    job = enqueue(user["id"], "study_generate", payload.model_dump(), f"study:{key}")
+    return {"job_id": job["id"], "status": job["status"]}
 
 
 @app.get("/analytics/summary")

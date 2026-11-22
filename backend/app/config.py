@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     supabase_service_role_key: str = ""
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
+    openai_tts_model: str = "tts-1"
+    openai_tts_voice: str = "alloy"
     cors_origins: str = "http://localhost:5173"
     max_upload_bytes: int = 20 * 1024 * 1024
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)

@@ -1,82 +1,102 @@
 # LumenLearn
 
-LumenLearn is a React/Supabase learning workspace with an optional Python FastAPI service for private document processing, OCR, audio transcription, retrieval-grounded tutoring, study material generation, and activity analytics.
+LumenLearn is an existing React/Supabase learning workspace with an optional FastAPI service. This repository extends the existing application rather than replacing it. Provider-backed features are only enabled when their server credentials and binaries are configured; offline fallbacks are labeled as development modes.
 
-## What is implemented
+## Implemented workflows
 
-### Existing student application
-- Supabase email/password registration and login; user profiles created by an auth trigger.
-- Private learning items (courses, notes, practice materials, and study sessions), private object uploads, a responsive dashboard, and theme controls.
-- Per-user row-level security on profiles, learning items, documents, document chunks, conversations, messages, quizzes, study events, and private storage.
-- Password reset requests and a reset page that validates the Supabase recovery session before updating the password.
+### Learner
+- Existing email/password signup, login, logout, reset-link, and password-update flows remain in place.
+- Upload private study files, enqueue persistent parsing/OCR/transcription/embedding work, and inspect completion or failure through the job status API.
+- Ask retrieval-grounded questions over owned materials, view returned source citations, and save generated study materials.
+- Browse published courses, enroll, link course resources through short-lived signed URLs, update course progress, submit work before deadlines, and view saved grades/feedback.
+- Review persisted quiz-attempt and study-event analytics. Weekly dashboard totals use recorded activity rather than sample data.
+- Read a tutor response using hosted TTS when configured, or the browser's local speech-synthesis voice when hosted speech is unavailable.
 
-### AI service (`backend/`)
-- Supabase access-token verification and server-only service-role client.
-- Authenticated processing of private PDF, DOCX, and TXT files; text normalization, overlap chunking, metadata, processing state, and reprocessing.
-- Image OCR through Tesseract when installed. Optional image description and diagram questions via configured OpenAI vision-capable model.
-- Optional audio transcription via OpenAI Whisper (`whisper-1`). Transcripts are processed as source text and can be summarized or queried.
-- Retrieval over user-owned chunks. OpenAI `text-embedding-3-small` is used when configured; otherwise deterministic hashed lexical vectors are used and explicitly labeled as non-semantic development retrieval.
-- OpenAI-grounded tutoring only when source passages are retrieved. Answers include the actual passage citations. Without OpenAI, the service returns retrieved excerpts with a development-mode notice; with no matching source, it returns no citations and does not claim grounding.
-- Persisted conversation and message history, source-based notes, summaries, concepts, short-answer prompts, and flashcard prompts.
-- Quiz attempt and study activity recording, weak-topic indicators, course progress summaries, and teacher/admin API role gates.
-- Teacher course creation/topic management and admin profile role listing/assignment endpoints.
+### Teacher
+- Create, edit, publish/unpublish courses, organize topics, and link teacher-owned private documents as course materials.
+- Review a roster, remove enrollments, create assignments with deadlines and point values, inspect submissions, grade, and save feedback.
+- View persisted enrollment progress and assignment-performance totals for managed courses.
 
-## Known boundaries
+### Administrator
+- Manage user roles through authenticated server checks and inspect platform-wide database record counts and recent background-job states.
+- Retry terminal failed jobs through a role-gated endpoint.
 
-This is not a claim that every element in the broader product vision is complete. The AI service is an initial modular implementation and needs deployment and provider configuration. Offline chunk vectors are lexical hashes, not a semantic embedding model. Without `OPENAI_API_KEY`, summaries and practice content are extractive prompts, not generative AI. OCR depends on the system Tesseract binary. Audio transcription and vision descriptions require OpenAI credentials. Browser-based course cards on the original dashboard remain a personal learning-items experience; the teacher course API has a minimal management interface. There is not yet a complete assignment/grading workflow, class roster and student review UI, calendar synchronization, text-to-speech, or production-grade job queue. Processing currently runs synchronously in FastAPI request workers and should move to a durable queue before high-volume use. No evaluation outcomes or model accuracy numbers are asserted.
+## Durable processing
 
-## Architecture
+`public.processing_jobs` is a Supabase/Postgres-backed queue with `queued`, `processing`, `completed`, and `failed` states, owner scoping, results, bounded retry counts, exponential retry delay, failure messages, and a partial unique index that prevents duplicate active work for the same user/type/key. The enqueue RPC is idempotent while work is active. A separate polling worker claims work atomically using `FOR UPDATE SKIP LOCKED`; worker leases are periodically heartbeated. A stopped worker's expired lease is eligible for recovery after 20 minutes. No Redis broker or local ephemeral queue is required.
 
-- `src/`: Vite React application, Supabase auth/data/storage client, and typed FastAPI client.
-- `backend/app/main.py`: FastAPI endpoints for document processing, RAG chat, image analysis, study material generation, teacher courses, admin role management, and activity analytics.
-- `backend/app/services/`: parsers, embeddings, text chunking, and Supabase access.
-- `backend/app/research/`: retrieval, citation, transcription/OCR, faithfulness proxy, and learning trend metric functions.
-- `backend/tests/`: deterministic unit tests for normalization, chunking, local embeddings, ranking metrics, and text evaluation metrics.
-- Supabase: Auth, Postgres, private Storage, and RLS. The schema is provisioned in the connected Supabase database; this project intentionally does not create or edit local Supabase migration files.
+The queue handles document extraction, OCR-ready image processing, audio transcription, chunk embedding/persistence, study-material generation, and configured speech generation. PDF/DOCX/TXT/image/audio processing shares the existing parser/embedding pipeline. If an operation repeatedly fails, the terminal error is saved for the user and administrator. Hosted TTS outputs are stored in the private `learning-materials` bucket and are returned only through a five-minute signed URL.
 
-The browser uses only the Supabase publishable/anon key. The AI service verifies the user's bearer token with Supabase Auth, then uses a service-role key only on the server. Every service-role query is constrained by the verified caller's user ID. Teacher/admin actions additionally check the caller's `profiles.role`; course RLS enforces teacher ownership. A database trigger prevents authenticated users from changing their own role.
+### Local backend and worker
 
-## Supabase resources
+1. Copy `.env.example` to `.env` and set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and the server-only `SUPABASE_SERVICE_ROLE_KEY`.
+2. Set `CORS_ORIGINS` to the exact local frontend origin. Set `OPENAI_API_KEY` only when hosted model features are required.
+3. From the repository root, start both containers with `docker compose up --build`. Compose starts `ai-api` on port 8000 and a separate restartable `ai-worker`; the worker shares the backend image and environment.
+4. Check `http://localhost:8000/health`. `/health` is a process health check and does not prove provider or database reachability. Check `/docs` for the API surface and inspect container logs plus job records for worker/provider errors.
+5. Install the Tesseract system executable in the backend image/host if OCR is required. OpenAI speech uses `OPENAI_TTS_MODEL` (default `tts-1`) and `OPENAI_TTS_VOICE` (default `alloy`). Local speech fallback is provided by browser speech synthesis and requires no API key.
 
-The connected project contains the original `profiles` and `learning_items` tables, plus `documents`, `document_chunks`, `conversations`, `messages`, `quiz_attempts`, `study_events`, `courses`, `enrollments`, and `course_topics`. All new tables have RLS enabled and explicit grants for the intended API roles. Private bucket `learning-materials` is restricted to user-ID-prefixed storage paths. A profile signup trigger copies the user's first name. New users default to student; administrator role assignment is protected and should only be performed by an existing administrator.
+The queue depends on Supabase/Postgres and Storage availability. Run at least one worker replica; multiple replicas can safely claim separate jobs. Monitor queue age, failed counts, processing duration, storage usage, provider rate limits, and worker heartbeats. The default 20-minute lease and 4 attempts are code/database defaults, not an SLA. Large workloads need load testing and operational tuning.
 
-Add the deployed site's `/auth/callback` and `/reset-password` URLs to Supabase Auth redirect allow-list. The frontend uses the current app origin to construct callback links.
+## Configuration and security
 
-## Configuration and run modes
+- Frontend: set `VITE_AI_API_URL` to the HTTPS FastAPI base URL (defaults to `http://localhost:8000`). The existing Vercel rewrite serves the React Router SPA from `index.html`.
+- Backend: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TTS_MODEL`, `OPENAI_TTS_VOICE`, `CORS_ORIGINS`, and `MAX_UPLOAD_BYTES` are read server-side. The service-role key and OpenAI key must never be included in Vite variables or frontend code.
+- CORS should contain only deployed frontend origins, not `*`. The current default is localhost for development.
+- Add deployment callback routes `/auth/callback` and `/reset-password` to the Supabase Auth redirect allow-list. The frontend constructs absolute callback URLs from the app's current origin; also configure the deployed origin in Supabase URL Configuration.
+- Keep the Supabase `learning-materials` bucket private. Service-role access is restricted in API handlers by verified ownership or course enrollment before generating short-lived signed links. Do not expose storage paths or service keys to unauthenticated callers.
+- FastAPI verifies bearer access tokens with Supabase Auth. User-scoped endpoints filter every record by the verified identity; teaching and admin endpoints check the stored `profiles.role`. Postgres RLS is enabled on application tables and policies restrict user/course records. Service-role code bypasses RLS, so its explicit owner/role checks remain essential.
+- Configure HTTPS, rate limits, upload limits, secret rotation, backups/restore drills, dependency scanning, and centralized redacted logs in the hosting platform. No production deployment or external service has been verified from this workspace.
 
-Copy `.env.example` to `.env` and supply the Supabase URL, anon/publishable key, and a **server-only** Supabase service-role key. Set `OPENAI_API_KEY` to enable OpenAI generation, embeddings, image analysis, and Whisper transcription. `OPENAI_MODEL` must name a model that supports the requested chat/vision features for your account. Configure `CORS_ORIGINS` with the exact trusted frontend origins. Never expose `SUPABASE_SERVICE_ROLE_KEY` or `OPENAI_API_KEY` to the browser or commit real values.
+## Database changes and migration handling
 
-The frontend calls `VITE_AI_API_URL` (default `http://localhost:8000`). Run the AI service with Docker Compose from the repository root after providing `.env`. The API health endpoint is `/health`; interactive OpenAPI documentation is available at `/docs` on the local service. For a non-container installation, install `backend/requirements.txt` in Python 3.12 and run Uvicorn with `backend` as the import root. Install the Tesseract executable separately to enable image OCR.
+The connected Supabase project was updated directly through the managed database tooling. The added structures include `processing_jobs`, `assignments`, `submissions`, and `course_materials`, plus queue claim/enqueue functions, indexes, grants, RLS, and policies. Existing `courses`, `enrollments`, `course_topics`, user data, auth configuration, and storage policies were retained. Do not apply a destructive reset.
 
-Vite frontend dependencies remain managed by the existing project. No extra client-side secret is needed. If the AI service is not running, uploads remain stored privately and clearly report that processing could not run; they are not marked as processed.
+This repository intentionally does not contain hand-written `supabase/migrations` files: that directory is generated/managed externally. For a separate deployment, compare the target database schema with the connected project's DDL, review role grants and RLS policies, then apply the reviewed changes through the organization's Supabase migration workflow before deploying the API. In particular, provision the job table/indexes/RPCs, assignment/submission/course-material tables and policies, course role policies, and storage access rules. Back up production data and test rollback/recovery in staging first. Schema changes were applied to the connected database; a separately versioned migration bundle has not been produced here.
 
-## API summary
+## API and access control
 
-- `GET /health` — service/provider mode.
-- `POST /documents/process` — process an already-uploaded, caller-owned Supabase document record.
-- `POST /images/analyze` — provider-backed private image description/question.
-- `POST /chat`, `GET /conversations`, `GET /conversations/{id}/messages` — source-grounded tutoring and history.
-- `POST /study/generate` — generate and persist summary, notes, key concepts, flashcards, or short-answer practice from provided source text.
-- `GET /analytics/summary`, `POST /analytics/quiz-attempt`, `POST /analytics/study-event` — record and calculate persisted activity signals.
-- `GET/POST /courses`, `POST /courses/{id}/topics` — role-restricted course API.
-- `GET /admin/users`, `PATCH /admin/users/{id}/role` — administrator-only user role tools.
+All endpoints other than `/health` require `Authorization: Bearer <Supabase access token>`.
 
-All non-health endpoints require `Authorization: Bearer <Supabase access token>`. The service never trusts a user ID from the request body for ownership.
+- `POST /documents/process`, `POST /study/generate`, `POST /tts`: enqueue durable jobs.
+- `GET /jobs/{id}`, `POST /jobs/{id}/retry`: owner-only monitoring/retry.
+- `GET /admin/jobs`, `POST /admin/jobs/{id}/retry`, `GET /admin/analytics`: administrator-only monitoring.
+- `POST /chat`, `/images/analyze`, `/conversations`, and conversation message routes: private study interactions.
+- `/courses`, `/courses/{id}/topics`, `/courses/{id}/materials`, `/courses/{id}/assignments`, `/courses/{id}/enrollments`, `/courses/{id}/submissions`, `/courses/{id}/analytics`: role- and enrollment-checked course workflows.
+- `/assignments/mine`, `/assignments/{id}/submissions`, `/submissions/{id}/grade`: student submission and teacher grading workflows.
+- `/analytics/summary`, `/analytics/quiz-attempt`, `/analytics/study-event`: persisted learner metrics and events.
+- `/admin/users`, `/admin/users/{id}/role`: administrator user/role management.
 
-## Research evaluation
+See `backend/app/main.py` and `src/lib/aiApi.ts` for the complete request/response contract. Do not pass a caller-supplied user ID as proof of ownership.
 
-The deterministic metric functions include Recall@K, Precision@K, MRR, NDCG@K, citation precision, word error rate, token-overlap faithfulness proxy, and quiz-score change. These are evaluation utilities, not reported experiment results. Build a consented, versioned test set with expected relevant chunk IDs and human-verified answers before interpreting scores. Token overlap is not a substitute for expert faithfulness review; adaptive score change is not evidence of causal effectiveness. Log latency/resource metrics in an external experiment harness before publishing results.
+## Analytics and research evaluation
 
-## Tests
+Analytics are computed from stored quiz attempts, study events, course enrollments/progress, assignments, and submissions. Teacher course summaries report stored enrollment progress and graded assignment scores. Platform counts are database record counts, not user-engagement estimates. Topic mastery is not claimed as a validated psychometric measure; quiz averages are attempts, not a causal learning gain. The dashboard's weekly activity counts only stored events.
 
-Backend tests live in `backend/tests/` and can run in an environment with the pinned backend dependencies. They test pure functions and do not contact Supabase or OpenAI. API integration, database RLS, live auth, upload, provider, OCR binary, and audio model tests require a configured deployment and have not been run in this workspace. Frontend TypeScript checks and the Vite production build are the available verified checks for this implementation turn; see the handoff message for their actual results.
+`backend/app/research/metrics.py` and `backend/app/research/benchmark.py` provide deterministic Recall@K, Precision@K, MRR, NDCG, citation precision, token-overlap answer-faithfulness proxy, OCR/transcription word error rate, adaptive score change, and processing-latency summaries. The synthetic fixtures include retrieval IDs and examples for OCR, speech, answers/citations, quiz-score changes, and latency. Run the benchmark modules from `backend/` with `python -m app.research.benchmark app/research/fixtures/retrieval_synthetic.jsonl` and `python -m app.research.evaluate_fixture app/research/fixtures/evaluation_synthetic.json`. These are reproducibility smoke fixtures only, not model evaluation results. No experimental results are claimed. Human-labeled retrieval/answer/OCR/speech datasets and representative latency traces still need to be collected and reviewed before publishing research conclusions.
 
-## Deployment checklist
+## Testing
 
-1. Provision the Supabase schema/policies and storage bucket in the connected project; never expose service-role credentials.
-2. Configure Auth site URL and allow-listed callback/reset routes.
-3. Configure backend secrets and CORS origins on the server/container platform.
-4. Set `VITE_AI_API_URL` to the HTTPS backend origin.
-5. Install Tesseract if OCR is required; configure OpenAI credentials only for requested provider features.
-6. Use HTTPS, request-size limits, rate limits, secret rotation, backups, and a durable queue before production/high-volume use.
-7. Promote an initial administrator through trusted database administration, not a student-facing client. Audit role changes.
+Backend test command from the repository root: `python -m pytest -c backend/pytest.ini backend/tests`. Tests cover basic API health/auth/role checks and deterministic parser/text/research behavior. The optional live Supabase test is skipped unless `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured. Authenticated cross-user RLS, Storage policy, provider, OCR-binary, worker restart, retry, and end-to-end course workflow tests still require isolated test credentials and a staging Supabase project.
+
+In this development environment no Python execution/test runner or live test Supabase credentials were available, so backend tests and live integrations have **not** been executed. Do not treat authored tests as passing. Frontend type/build checks are recorded only for the exact current snapshot in the completion report.
+
+## Deployment readiness and remaining limitations
+
+- Compose runs separate API and worker containers with restart policies and an API health check. Health currently indicates process liveness only; add a monitored database/provider readiness check appropriate to deployment.
+- Configure `CORS_ORIGINS`, browser `VITE_AI_API_URL`, server-only secrets, Supabase redirect allow-list, private Storage bucket/policies, and the reviewed database schema before releasing.
+- OpenAI chat, embeddings, vision, Whisper, and TTS are unverified until valid credentials and eligible models are configured. Without OpenAI, extractive study prompts and lexical retrieval are development fallbacks. OCR requires Tesseract. Local TTS uses browser support.
+- Current file upload preview endpoint is not a substitute for the private Supabase storage workflow. Image description remains request-based; OCR/image document processing is queued.
+- API integration and RLS code exists, but a staged full registration-to-submission workflow, password-reset email delivery, service-role isolation audit, external provider calls, and deployment have not been exercised in this environment. Configure staging credentials and run the test suite and user workflows before production.
+- Monitoring currently emits structured request/worker logs and persists job status. External log aggregation, alerting, retention policy, abuse controls, and provider spend controls must be configured in the hosting platform.
+
+## Relevant paths
+
+- `src/pages/Index.tsx` — existing dashboard plus learner/teacher/admin interfaces.
+- `src/lib/aiApi.ts` — typed browser API client.
+- `backend/app/main.py` — authenticated FastAPI routes.
+- `backend/app/services/jobs.py`, `backend/app/worker.py` — durable queue and worker.
+- `backend/app/services/pipeline.py`, `generation.py`, `parsers.py`, `embeddings.py` — existing processing services and worker reuse.
+- `backend/app/research/` — evaluation metrics, benchmark, and synthetic fixture.
+- `backend/tests/` — backend test suite.
+- `docker-compose.yml`, `backend/Dockerfile`, `.env.example` — local/deployment configuration examples.
+- `vercel.json` — SPA rewrite for frontend deployment.

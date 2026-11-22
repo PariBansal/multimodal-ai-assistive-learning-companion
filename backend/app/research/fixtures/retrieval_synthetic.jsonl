@@ -1,0 +1,2 @@
+{"query_id":"synthetic-1","retrieved_chunk_ids":["chunk-a","chunk-x","chunk-b"],"relevant_chunk_ids":["chunk-a","chunk-b"]}
+{"query_id":"synthetic-2","retrieved_chunk_ids":["chunk-z","chunk-c"],"relevant_chunk_ids":["chunk-c"]}

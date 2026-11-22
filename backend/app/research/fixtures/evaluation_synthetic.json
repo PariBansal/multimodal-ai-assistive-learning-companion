@@ -1,0 +1,8 @@
+{
+  "fixture_type": "synthetic_only_not_experimental_results",
+  "ocr": [{"reference": "the water cycle includes evaporation and condensation", "hypothesis": "the water cycle includes evaporation condensation"}],
+  "speech": [{"reference": "plants use sunlight to make food", "hypothesis": "plants use sunlight to make food"}],
+  "answers": [{"answer": "Water evaporates from oceans and condenses into clouds.", "sources": "Water evaporates from oceans. Water vapor cools and condenses into clouds.", "cited_chunk_ids": ["chunk-water", "chunk-unsupported"], "supported_chunk_ids": ["chunk-water"]}],
+  "adaptive_learning": [{"first_attempt_scores": [50, 60], "later_attempt_scores": [60, 70]}],
+  "processing_latency_ms": [120.0, 240.0, 360.0]
+}
