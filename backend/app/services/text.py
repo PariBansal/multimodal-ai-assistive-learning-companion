@@ -2,6 +2,8 @@ import re
 from collections import Counter
 from math import sqrt
 
+STOP_WORDS = {"a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "how", "i", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "was", "what", "when", "where", "which", "who", "why", "with", "you"}
+
 
 def normalize_text(text: str) -> str:
     text = text.replace("\x00", " ").replace("\r\n", "\n").replace("\r", "\n")
@@ -44,3 +46,11 @@ def cosine(left: list[float], right: list[float]) -> float:
     if len(left) != len(right):
         return 0.0
     return sum(a * b for a, b in zip(left, right))
+
+
+def lexical_relevance(query: str, passage: str) -> float:
+    query_terms = {term for term in re.findall(r"[a-z0-9]+", query.lower()) if len(term) > 2 and term not in STOP_WORDS}
+    if not query_terms:
+        return 0.0
+    passage_terms = set(re.findall(r"[a-z0-9]+", passage.lower()))
+    return len(query_terms & passage_terms) / len(query_terms)

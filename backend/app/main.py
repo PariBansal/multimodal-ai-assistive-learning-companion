@@ -13,7 +13,7 @@ from app.services.parsers import extract_text
 from app.services.jobs import enqueue, dedupe_text, get_owned_job, retry_failed, signed_audio_url
 from app.services.embeddings import embed_many
 from app.services.store import admin_client, verify_user
-from app.services.text import chunk_text, cosine
+from app.services.text import chunk_text, cosine, lexical_relevance
 
 app = FastAPI(title="LumenLearn AI Services", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
@@ -544,7 +544,10 @@ def chat(payload: ChatRequest, user: dict = Depends(current_user)):
         title = payload.question.strip()[:75]
         conversation = db.table("conversations").insert({"user_id": owner, "title": title}).execute().data[0]
         conversation_id = conversation["id"]
-    query_vectors, query_embedding_mode = embed_many([payload.question])
+    try:
+        query_vectors, query_embedding_mode = embed_many([payload.question])
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail="The configured embedding provider is unavailable. Try again after it recovers.") from exc
     query_vector = query_vectors[0]
     chunk_query = db.table("document_chunks").select("id,document_id,content,embedding,metadata").eq("user_id", owner)
     if payload.document_ids:
@@ -555,8 +558,13 @@ def chat(payload: ChatRequest, user: dict = Depends(current_user)):
         chunk_query = chunk_query.in_("document_id", allowed)
     rows = chunk_query.limit(1000).execute().data or []
     compatible_rows = [row for row in rows if row["metadata"].get("embedding_mode") == query_embedding_mode]
-    ranked = sorted(((cosine(query_vector, row["embedding"] or []), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
-    hits = [(score, row) for score, row in ranked[:4] if score > 0]
+    if query_embedding_mode == "hashed-lexical-offline":
+        ranked = sorted(((lexical_relevance(payload.question, row["content"]), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
+        minimum_score = 0.0
+    else:
+        ranked = sorted(((cosine(query_vector, row["embedding"] or []), row) for row in compatible_rows), key=lambda item: item[0], reverse=True)
+        minimum_score = 0.25
+    hits = [(score, row) for score, row in ranked[:4] if score > minimum_score]
     citations = [{"document_id": row["document_id"], "chunk_id": row["id"], "filename": row["metadata"].get("filename", "Learning material"), "excerpt": row["content"][:450], "score": round(score, 4)} for score, row in hits]
     history = db.table("messages").select("role,content").eq("conversation_id", conversation_id).eq("user_id", owner).order("created_at", desc=True).limit(8).execute().data or []
     prior_messages = [{"role": row["role"], "content": row["content"]} for row in reversed(history)]

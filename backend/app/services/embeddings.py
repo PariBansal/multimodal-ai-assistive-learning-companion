@@ -10,6 +10,6 @@ def embed_many(texts: list[str]) -> tuple[list[list[float]], str]:
             result = OpenAI(api_key=settings.openai_api_key).embeddings.create(model="text-embedding-3-small", input=texts)
             ordered = sorted(result.data, key=lambda row: row.index)
             return [row.embedding for row in ordered], "openai-text-embedding-3-small"
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError("The configured embedding provider is unavailable; processing was not completed.") from exc
     return [local_embedding(text) for text in texts], "hashed-lexical-offline"

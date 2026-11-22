@@ -1,4 +1,4 @@
-from app.services.text import chunk_text, cosine, local_embedding, normalize_text
+from app.services.text import chunk_text, cosine, lexical_relevance, local_embedding, normalize_text
 from app.research.metrics import ndcg_at_k, precision_at_k, recall_at_k, reciprocal_rank, token_overlap_faithfulness, word_error_rate, quiz_improvement
 
 
@@ -18,6 +18,12 @@ def test_local_vectors_are_repeatable_and_cosine_orders_matching_terms():
     first = local_embedding("cell membrane biology")
     assert first == local_embedding("cell membrane biology")
     assert cosine(first, local_embedding("cell membrane")) > cosine(first, local_embedding("roman empire"))
+
+
+def test_offline_retrieval_ignores_question_stop_words_and_requires_topic_overlap():
+    passage = "Photosynthesis converts light into chemical energy in plants."
+    assert lexical_relevance("What is photosynthesis?", passage) == 1
+    assert lexical_relevance("How is it done?", passage) == 0
 
 
 def test_retrieval_metrics():

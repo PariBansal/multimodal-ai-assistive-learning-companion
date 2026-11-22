@@ -33,7 +33,7 @@ The Vite preview is configured for port 8080; API calls default to `http://local
 
 1. Copy `.env.example` to `.env` and set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and the server-only `SUPABASE_SERVICE_ROLE_KEY`.
 2. Set `CORS_ORIGINS` to the exact local frontend origin. Set `OPENAI_API_KEY` only when hosted model features are required.
-3. From the repository root, start both containers with `docker compose up --build`. Compose starts `ai-api` on port 8000 and a separate restartable `ai-worker`; the worker shares the backend image and environment.
+3. From the repository root, start both containers with `docker compose up --build`. Compose starts `ai-api` on port 8000 and a separate restartable `ai-worker`; the worker shares the backend image and environment. For native Windows development, run Uvicorn and `python -m app.worker` in separate PowerShell windows from `backend/`; the API process does not start a worker automatically.
 4. Check `http://localhost:8000/health`. `/health` is a process health check and does not prove provider or database reachability. Check `/docs` for the API surface and inspect container logs plus job records for worker/provider errors.
 5. Install the Tesseract system executable in the backend image/host if OCR is required. OpenAI speech uses `OPENAI_TTS_MODEL` (default `tts-1`) and `OPENAI_TTS_VOICE` (default `alloy`). Local speech fallback is provided by browser speech synthesis and requires no API key.
 

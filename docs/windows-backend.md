@@ -21,13 +21,21 @@ In `backend/.env`, enter the required Supabase project URL, anon key, and server
 
 ## Start and check the API
 
-Keep this PowerShell window open; FastAPI runs in the foreground:
+Keep one PowerShell window open for the API; FastAPI runs in the foreground:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-In another PowerShell window, check liveness and the browser preflight:
+Open a second PowerShell window at `backend/` and start the separate persistent queue worker. Running FastAPI alone does not execute queued document jobs:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.worker
+```
+
+Keep both windows open. The worker polls Supabase every two seconds, claims queued jobs atomically, retries transient failures, and emits job outcomes to its console. Existing queued jobs will be picked up when it starts. In Docker Compose, `docker compose up --build` starts both `ai-api` and `ai-worker` automatically.
+
+In a third PowerShell window, check liveness and the browser preflight:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/health

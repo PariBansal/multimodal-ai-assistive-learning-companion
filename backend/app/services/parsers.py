@@ -19,7 +19,9 @@ def extract_text(filename: str, content_type: str, body: bytes) -> tuple[str, di
         return normalize_text("\n\n".join(pages)), {"pages": len(pages), "parser": "pypdf"}
     if suffix == ".docx":
         document = Document(BytesIO(body))
-        return normalize_text("\n".join(paragraph.text for paragraph in document.paragraphs)), {"parser": "python-docx"}
+        paragraphs = [paragraph.text for paragraph in document.paragraphs]
+        tables = ["\t".join(cell.text for cell in row.cells) for table in document.tables for row in table.rows]
+        return normalize_text("\n".join([*paragraphs, *tables])), {"parser": "python-docx"}
     if suffix == ".txt":
         return normalize_text(body.decode("utf-8-sig")), {"parser": "utf-8"}
     if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
