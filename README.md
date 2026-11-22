@@ -29,6 +29,8 @@ The queue handles document extraction, OCR-ready image processing, audio transcr
 
 ### Local backend and worker
 
+The Vite preview is configured for port 8080; API calls default to `http://localhost:8000`. FastAPI is a separate Python service and is not started by Vite/Dyad's frontend process. For native Windows PowerShell startup and connectivity checks, see [`docs/windows-backend.md`](docs/windows-backend.md).
+
 1. Copy `.env.example` to `.env` and set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and the server-only `SUPABASE_SERVICE_ROLE_KEY`.
 2. Set `CORS_ORIGINS` to the exact local frontend origin. Set `OPENAI_API_KEY` only when hosted model features are required.
 3. From the repository root, start both containers with `docker compose up --build`. Compose starts `ai-api` on port 8000 and a separate restartable `ai-worker`; the worker shares the backend image and environment.

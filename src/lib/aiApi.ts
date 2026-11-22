@@ -1,13 +1,19 @@
 import type { Session } from '@supabase/supabase-js';
 
-const apiBase = import.meta.env.VITE_AI_API_URL || 'http://localhost:8000';
+const apiBase = (import.meta.env.VITE_AI_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
 export type JobStatus = { id: string; job_type: string; status: 'queued' | 'processing' | 'completed' | 'failed'; attempts: number; max_attempts: number; error_message: string | null; result: Record<string, unknown> };
 
 async function request<T>(session: Session, path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(`${apiBase}${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${session.access_token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers: { Authorization: `Bearer ${session.access_token}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
+    });
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : 'Network request failed.';
+    throw new Error(`Cannot reach the LumenLearn AI backend at ${apiBase}. Confirm FastAPI is listening on port 8000 and CORS allows this preview origin. ${cause}`);
+  }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.detail || `Learning service request failed (${response.status})`);
   return body as T;
