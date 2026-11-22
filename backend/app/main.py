@@ -16,7 +16,7 @@ from app.services.store import admin_client, verify_user
 from app.services.text import chunk_text, cosine
 
 app = FastAPI(title="LumenLearn AI Services", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=True, allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 logger = logging.getLogger("lumenlearn.api")
 
 

@@ -29,3 +29,8 @@ dist-ssr
 /playwright/.cache/
 .last-run.json
 .dyad/
+
+# Local environment secrets; keep committed templates only
+.env
+.env.*
+!**/.env.example
