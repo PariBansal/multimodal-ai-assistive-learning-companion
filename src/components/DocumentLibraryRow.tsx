@@ -44,8 +44,8 @@ export default function DocumentLibraryRow({ title, detail, addedAt, storagePath
     {storagePath && (fileUrl ? <a className="small-outline" href={fileUrl} target="_blank" rel="noreferrer"><ExternalLink size={14}/>Open file</a> : <button className="small-outline" onClick={() => void openDocument()} disabled={opening}>
       <ExternalLink size={14}/>{opening ? "Preparing…" : "Get secure link"}
     </button>)}
-    {storagePath && status !== "ready" && <button className="small-outline" onClick={onRetry}>
-      <RefreshCw size={14}/>{status === "failed" ? "Retry processing" : "Process"}
+    {storagePath && <button className="small-outline" onClick={onRetry} disabled={status === "processing"}>
+      <RefreshCw size={14}/>{status === "ready" ? "Reprocess" : status === "failed" ? "Retry processing" : status === "processing" ? "Processing…" : "Process"}
     </button>}
     <button className="more-button" onClick={onDelete} aria-label={`Remove ${title}`}><X size={15}/></button>
   </article>;
