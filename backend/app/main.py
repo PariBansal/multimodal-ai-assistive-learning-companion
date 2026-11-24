@@ -679,6 +679,17 @@ def analytics(user: dict = Depends(current_user)):
     return {"quiz_attempts": len(attempts), "average_accuracy": accuracy, "best_score": max((float(row["score"]) for row in attempts), default=None), "correct_answers": sum(int(row.get("correct_count") or 0) for row in attempts), "incorrect_answers": sum(int(row.get("incorrect_count") or 0) for row in attempts), "unanswered_questions": sum(int(row.get("unanswered_count") or 0) for row in attempts), "study_minutes": minutes, "topics": topics, "strong_topics": strong_topics, "weak_topics": weak_topics, "difficulty_accuracy": difficulty_accuracy, "progress_over_time": progress, "recommendations": recommendations, "recent_attempts": recent, "course_progress": [{"title": item["title"], "progress": item["progress"]} for item in items if item["kind"] == "course"], "activity": events}
 
 
+def _attempt_matches_submission(attempt: dict, payload: QuizAttemptInput) -> bool:
+    if attempt.get("learning_item_id") != str(payload.learning_item_id):
+        return False
+    saved_answers = {
+        answer["question_id"]: answer["selected_answer"]
+        for answer in attempt.get("answers", [])
+        if answer.get("selected_answer") is not None
+    }
+    return saved_answers == payload.selected_answers
+
+
 @app.post("/analytics/quiz-attempt")
 def record_quiz_attempt(payload: QuizAttemptInput, user: dict = Depends(current_user)):
     db = admin_client()
@@ -686,6 +697,8 @@ def record_quiz_attempt(payload: QuizAttemptInput, user: dict = Depends(current_
     key = str(payload.idempotency_key)
     existing = db.table("quiz_attempts").select("*").eq("user_id", owner).eq("idempotency_key", key).maybe_single().execute().data
     if existing:
+        if not _attempt_matches_submission(existing, payload):
+            raise HTTPException(status_code=409, detail="This idempotency key was already used for a different quiz submission.")
         return existing
     item = db.table("learning_items").select("id,kind,title,detail,metadata").eq("id", str(payload.learning_item_id)).eq("user_id", owner).maybe_single().execute().data
     if not item or item["kind"] != "quiz":
@@ -738,6 +751,8 @@ def record_quiz_attempt(payload: QuizAttemptInput, user: dict = Depends(current_
     except Exception as exc:
         retry = db.table("quiz_attempts").select("*").eq("user_id", owner).eq("idempotency_key", key).maybe_single().execute().data
         if retry:
+            if not _attempt_matches_submission(retry, payload):
+                raise HTTPException(status_code=409, detail="This idempotency key was already used for a different quiz submission.") from exc
             return retry
         raise HTTPException(status_code=500, detail="Quiz submission could not be saved. Please retry the same submission.") from exc
 

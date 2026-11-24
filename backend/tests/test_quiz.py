@@ -187,7 +187,7 @@ def test_malformed_or_incomplete_answer_key_returns_conflict(monkeypatch, malfor
 
 
 def test_repeat_submission_returns_existing_attempt(monkeypatch):
-    original = {"id": "prior", "user_id": USER_ID, "idempotency_key": IDEMPOTENCY_KEY, "score": 50, "answers": []}
+    original = {"id": "prior", "user_id": USER_ID, "learning_item_id": QUIZ_ID, "idempotency_key": IDEMPOTENCY_KEY, "score": 50, "answers": [{"question_id": "q1", "selected_answer": "A"}]}
     db = FakeDatabase(answer_key=ANSWER_KEY, attempts=[original])
     monkeypatch.setattr(main, "admin_client", lambda: db)
     result = call_submit(db, submission({"q1": "A"}))
@@ -195,8 +195,22 @@ def test_repeat_submission_returns_existing_attempt(monkeypatch):
     assert len(db.rows["quiz_attempts"]) == 1
 
 
+@pytest.mark.parametrize("payload", [
+    submission({"q1": "A"}, quiz_id=str(uuid4())),
+    submission({"q1": "D"}),
+])
+def test_reusing_idempotency_key_for_different_submission_returns_conflict(monkeypatch, payload):
+    original = {"id": "prior", "user_id": USER_ID, "learning_item_id": QUIZ_ID, "idempotency_key": IDEMPOTENCY_KEY, "score": 50, "answers": [{"question_id": "q1", "selected_answer": "A"}]}
+    db = FakeDatabase(answer_key=ANSWER_KEY, attempts=[original])
+    monkeypatch.setattr(main, "admin_client", lambda: db)
+    with pytest.raises(HTTPException) as error:
+        call_submit(db, payload)
+    assert error.value.status_code == 409
+    assert len(db.rows["quiz_attempts"]) == 1
+
+
 def test_retry_after_insert_conflict_returns_existing_attempt(monkeypatch):
-    saved = {"id": "concurrent", "user_id": USER_ID, "idempotency_key": IDEMPOTENCY_KEY, "score": 100, "answers": []}
+    saved = {"id": "concurrent", "user_id": USER_ID, "learning_item_id": QUIZ_ID, "idempotency_key": IDEMPOTENCY_KEY, "score": 100, "answers": [{"question_id": "q1", "selected_answer": "A"}, {"question_id": "q2", "selected_answer": "B"}]}
     db = FakeDatabase(answer_key=ANSWER_KEY, attempts=[saved], insert_error=RuntimeError("lost response"))
     monkeypatch.setattr(main, "admin_client", lambda: db)
     result = call_submit(db, submission({"q1": "A", "q2": "B"}))
@@ -225,7 +239,7 @@ def test_analytics_are_owner_scoped_and_aggregate_real_attempt_rows(monkeypatch)
         {"id": str(index), "user_id": USER_ID, "score": score, "topic": topic, "difficulty": difficulty, "total_questions": 2, "correct_count": correct, "incorrect_count": 2-correct, "unanswered_count": 0, "created_at": when, "duration_seconds": 20, "answers": []}
         for index, (score, topic, difficulty, correct) in enumerate([(50, "Biology", "easy", 1), (100, "Biology", "hard", 2), (0, "History", "easy", 0)])
     ]
-    events = [{"event_type": "study_session", "topic": "Review", "duration_minutes": 15, "created_at": when}]
+    events = [{"user_id": USER_ID, "event_type": "study_session", "topic": "Review", "duration_minutes": 15, "created_at": when}]
     items = [{"kind": "course", "title": "Bio", "progress": 25, "updated_at": when}]
     class AnalyticsDB:
         def table(self, name):
