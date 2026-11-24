@@ -25,7 +25,7 @@ def run_job(job: dict) -> dict:
         db.table("documents").update({"status": "processing", "error_message": None}).eq("id", document_id).eq("user_id", user_id).execute()
         return process_document(user_id, document_id)
     if job["job_type"] == "study_generate":
-        return generate_and_save(user_id, payload["source_text"], payload["kind"], payload.get("topic", ""), payload.get("difficulty", "medium"), payload.get("question_count", 10))
+        return generate_and_save(user_id, payload["source_text"], payload["kind"], payload.get("topic", ""), payload.get("difficulty", "medium"), payload.get("question_count", 10), payload.get("document_ids", []))
     if job["job_type"] == "text_to_speech":
         if not settings.openai_api_key:
             raise RuntimeError("Text-to-speech requires OPENAI_API_KEY. Use browser speech synthesis as the local fallback.")

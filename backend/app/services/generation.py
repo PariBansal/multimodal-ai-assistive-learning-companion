@@ -5,7 +5,7 @@ from app.config import settings
 from app.services.store import admin_client
 
 
-def generate_and_save(user_id: str, source_text: str, kind: str, topic: str, difficulty: str = "medium", question_count: int = 10) -> dict:
+def generate_and_save(user_id: str, source_text: str, kind: str, topic: str, difficulty: str = "medium", question_count: int = 10, document_ids: list[str] | None = None) -> dict:
     sentences = [part.strip() for part in source_text.replace("\n", " ").split(". ") if len(part.strip()) > 35]
     if not sentences:
         raise ValueError("The supplied text is too short to generate study material.")
@@ -36,7 +36,7 @@ def generate_and_save(user_id: str, source_text: str, kind: str, topic: str, dif
     if kind == "quiz":
         content, keys = _validate_quiz(content, question_count)
     kind_for_storage = kind if kind in {"flashcards", "quiz"} else "note"
-    record = admin_client().table("learning_items").insert({"user_id": user_id, "kind": kind_for_storage, "title": f"{kind.title()}: {topic or 'Study material'}", "detail": json.dumps(content), "metadata": {"generated": True, "mode": mode, "topic": topic or "General", "difficulty": difficulty if kind == "quiz" else None}}).execute().data[0]
+    record = admin_client().table("learning_items").insert({"user_id": user_id, "kind": kind_for_storage, "title": f"{kind.title()}: {topic or 'Study material'}", "detail": json.dumps(content), "metadata": {"generated": True, "mode": mode, "topic": topic or "General", "difficulty": difficulty if kind == "quiz" else None, "question_count": question_count if kind == "quiz" else None, "source_document_ids": document_ids or []}}).execute().data[0]
     if keys is not None:
         try:
             admin_client().table("quiz_answer_keys").insert({"learning_item_id": record["id"], "user_id": user_id, "answer_key": keys}).execute()
