@@ -7,6 +7,7 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAI
 from pydantic import BaseModel, Field
+from uuid import UUID
 
 from app.config import settings
 from app.services.parsers import extract_text
@@ -102,10 +103,10 @@ class ImageQuestion(BaseModel):
 
 
 class QuizAttemptInput(BaseModel):
-    topic: str = Field(default="General", max_length=200)
-    score: float = Field(ge=0, le=100)
-    total_questions: int = Field(gt=0, le=500)
-    answers: list = Field(default_factory=list, max_length=500)
+    learning_item_id: UUID
+    idempotency_key: UUID
+    selected_answers: dict[str, str] = Field(default_factory=dict, max_length=50)
+    duration_seconds: int | None = Field(default=None, ge=0, le=86400)
 
 
 class StudyEventInput(BaseModel):
@@ -120,9 +121,12 @@ class SpeechRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
-    source_text: str = Field(min_length=30, max_length=30000)
+    source_text: str = Field(default="", max_length=30000)
     kind: str = Field(pattern="^(summary|flashcards|quiz|notes|concepts)$")
     topic: str = Field(default="", max_length=300)
+    difficulty: str = Field(default="medium", pattern="^(easy|medium|hard)$")
+    question_count: int = Field(default=10, ge=3, le=20)
+    document_ids: list[UUID] = Field(default_factory=list, max_length=10)
 
 
 def require_role(user_id: str, allowed: set[str]) -> str:
@@ -620,8 +624,21 @@ def messages(conversation_id: str, user: dict = Depends(current_user)):
 
 @app.post("/study/generate")
 def generate_study_material(payload: GenerateRequest, user: dict = Depends(current_user)):
-    key = dedupe_text(payload.kind, payload.topic, payload.source_text)
-    job = enqueue(user["id"], "study_generate", payload.model_dump(), f"study:{key}")
+    db = admin_client()
+    source_text = payload.source_text.strip()
+    if payload.document_ids:
+        docs = db.table("documents").select("id,extracted_text,status").eq("user_id", user["id"]).in_("id", [str(item) for item in payload.document_ids]).execute().data or []
+        if len(docs) != len(payload.document_ids) or any(doc["status"] != "ready" or not doc.get("extracted_text") for doc in docs):
+            raise HTTPException(status_code=400, detail="Every selected document must be processed and owned by your account.")
+        source_text = (source_text + "\n\n" + "\n\n".join(doc["extracted_text"] for doc in docs)).strip()
+    if len(source_text) < 30:
+        raise HTTPException(status_code=422, detail="Provide at least 30 characters of source text or select processed study documents.")
+    source_text = source_text[:30000]
+    job_payload = payload.model_dump(mode="json")
+    job_payload["source_text"] = source_text
+    job_payload["document_ids"] = [str(item) for item in payload.document_ids]
+    key = dedupe_text(payload.kind, payload.topic, payload.difficulty, str(payload.question_count), source_text)
+    job = enqueue(user["id"], "study_generate", job_payload, f"study:{key}")
     return {"job_id": job["id"], "status": job["status"]}
 
 
@@ -629,23 +646,95 @@ def generate_study_material(payload: GenerateRequest, user: dict = Depends(curre
 def analytics(user: dict = Depends(current_user)):
     db = admin_client()
     owner = user["id"]
-    attempts = db.table("quiz_attempts").select("score,topic,created_at").eq("user_id", owner).order("created_at").execute().data or []
+    attempts = db.table("quiz_attempts").select("id,score,topic,difficulty,total_questions,correct_count,incorrect_count,unanswered_count,created_at,duration_seconds,answers").eq("user_id", owner).eq("completed", True).order("created_at").execute().data or []
     events = db.table("study_events").select("event_type,topic,duration_minutes,created_at").eq("user_id", owner).order("created_at").execute().data or []
     items = db.table("learning_items").select("kind,title,progress,updated_at").eq("user_id", owner).execute().data or []
     accuracy = round(sum(float(item["score"]) for item in attempts) / len(attempts), 1) if attempts else None
-    totals: dict[str, dict] = {}
+    topic_totals: dict[str, dict] = {}
+    difficulty_totals: dict[str, dict] = {}
+    daily: dict[str, list[float]] = {}
     for attempt in attempts:
-        topic = attempt["topic"]
-        totals.setdefault(topic, {"attempts": 0, "scores": []})["scores"].append(float(attempt["score"]))
-        totals[topic]["attempts"] += 1
-    weak_topics = [{"topic": topic, "average_score": round(sum(entry["scores"]) / len(entry["scores"]), 1), "attempts": entry["attempts"]} for topic, entry in totals.items() if sum(entry["scores"]) / len(entry["scores"]) < 70]
+        score = float(attempt["score"])
+        topic = attempt["topic"] or "General"
+        topic_totals.setdefault(topic, {"attempts": 0, "scores": [], "correct": 0, "incorrect": 0})
+        topic_totals[topic]["attempts"] += 1
+        topic_totals[topic]["scores"].append(score)
+        topic_totals[topic]["correct"] += int(attempt.get("correct_count") or 0)
+        topic_totals[topic]["incorrect"] += int(attempt.get("incorrect_count") or 0)
+        difficulty = attempt.get("difficulty") or "medium"
+        difficulty_totals.setdefault(difficulty, {"attempts": 0, "scores": [], "correct": 0, "total": 0})
+        difficulty_totals[difficulty]["attempts"] += 1
+        difficulty_totals[difficulty]["scores"].append(score)
+        difficulty_totals[difficulty]["correct"] += int(attempt.get("correct_count") or 0)
+        difficulty_totals[difficulty]["total"] += int(attempt.get("total_questions") or 0)
+        daily.setdefault(attempt["created_at"][:10], []).append(score)
+    topics = [{"topic": topic, "average_score": round(sum(data["scores"]) / len(data["scores"]), 1), "attempts": data["attempts"], "correct": data["correct"], "incorrect": data["incorrect"]} for topic, data in topic_totals.items()]
+    strong_topics = [row for row in topics if row["average_score"] >= 80]
+    weak_topics = [row for row in topics if row["average_score"] < 70]
+    difficulty_accuracy = [{"difficulty": difficulty, "attempts": data["attempts"], "accuracy": round(data["correct"] / data["total"] * 100, 1) if data["total"] else None} for difficulty, data in difficulty_totals.items()]
+    recent = [{"id": row["id"], "topic": row["topic"], "difficulty": row.get("difficulty") or "medium", "score": float(row["score"]), "total_questions": row["total_questions"], "correct_count": row.get("correct_count", 0), "incorrect_count": row.get("incorrect_count", 0), "unanswered_count": row.get("unanswered_count", 0), "created_at": row["created_at"]} for row in attempts[-10:][::-1]]
+    progress = [{"date": date, "score": round(sum(scores) / len(scores), 1), "attempts": len(scores)} for date, scores in sorted(daily.items())]
+    recommendations = [{"topic": row["topic"], "reason": f"Your average is {row['average_score']}% across {row['attempts']} completed quizzes.", "suggestion": "Try a short, easy practice quiz on this topic, then revisit the questions you missed."} for row in sorted(weak_topics, key=lambda row: row["average_score"])[:3]]
     minutes = sum(int(event["duration_minutes"]) for event in events)
-    return {"quiz_attempts": len(attempts), "average_accuracy": accuracy, "study_minutes": minutes, "weak_topics": weak_topics, "course_progress": [{"title": item["title"], "progress": item["progress"]} for item in items if item["kind"] == "course"], "activity": events}
+    return {"quiz_attempts": len(attempts), "average_accuracy": accuracy, "best_score": max((float(row["score"]) for row in attempts), default=None), "correct_answers": sum(int(row.get("correct_count") or 0) for row in attempts), "incorrect_answers": sum(int(row.get("incorrect_count") or 0) for row in attempts), "unanswered_questions": sum(int(row.get("unanswered_count") or 0) for row in attempts), "study_minutes": minutes, "topics": topics, "strong_topics": strong_topics, "weak_topics": weak_topics, "difficulty_accuracy": difficulty_accuracy, "progress_over_time": progress, "recommendations": recommendations, "recent_attempts": recent, "course_progress": [{"title": item["title"], "progress": item["progress"]} for item in items if item["kind"] == "course"], "activity": events}
 
 
 @app.post("/analytics/quiz-attempt")
 def record_quiz_attempt(payload: QuizAttemptInput, user: dict = Depends(current_user)):
-    return admin_client().table("quiz_attempts").insert({"user_id": user["id"], **payload.model_dump()}).execute().data
+    db = admin_client()
+    owner = user["id"]
+    key = str(payload.idempotency_key)
+    existing = db.table("quiz_attempts").select("*").eq("user_id", owner).eq("idempotency_key", key).maybe_single().execute().data
+    if existing:
+        return existing
+    item = db.table("learning_items").select("id,kind,title,detail,metadata").eq("id", str(payload.learning_item_id)).eq("user_id", owner).maybe_single().execute().data
+    if not item or item["kind"] != "quiz":
+        raise HTTPException(status_code=404, detail="Quiz not found.")
+    key_row = db.table("quiz_answer_keys").select("answer_key").eq("learning_item_id", str(payload.learning_item_id)).eq("user_id", owner).maybe_single().execute().data
+    if not key_row:
+        raise HTTPException(status_code=409, detail="This quiz has no verified answer key and cannot be scored.")
+    try:
+        quiz = json.loads(item["detail"])
+        questions = quiz["questions"]
+        answer_key = {row["question_id"]: row for row in key_row["answer_key"]}
+        if not questions or len(questions) != len(answer_key) or len(questions) > 50:
+            raise ValueError("Question and answer-key counts do not match.")
+        reviews = []
+        correct = incorrect = unanswered = 0
+        for question in questions:
+            question_id = question["question_id"]
+            answer = answer_key.get(question_id)
+            if not answer:
+                raise ValueError("A question is missing its verified answer key.")
+            choice_ids = {choice["id"] for choice in question["choices"]}
+            if answer["correct_answer"] not in choice_ids:
+                raise ValueError("A quiz answer key does not match its choices.")
+            selected = payload.selected_answers.get(question_id)
+            if selected is not None and selected not in choice_ids:
+                raise HTTPException(status_code=422, detail="A selected answer is not one of the available choices.")
+            is_correct = selected == answer["correct_answer"] if selected is not None else None
+            if is_correct is True:
+                correct += 1
+            elif is_correct is False:
+                incorrect += 1
+            else:
+                unanswered += 1
+            reviews.append({"question_id": question_id, "prompt": question["prompt"], "choices": question["choices"], "selected_answer": selected, "correct_answer": answer["correct_answer"], "is_correct": is_correct, "explanation": answer["explanation"]})
+    except HTTPException:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="This quiz does not have a complete, valid answer key.") from exc
+    total = len(reviews)
+    score = round(correct / total * 100, 2)
+    metadata = item.get("metadata") or {}
+    attempt = {"user_id": owner, "learning_item_id": str(payload.learning_item_id), "topic": metadata.get("topic") or "General", "difficulty": metadata.get("difficulty") or "medium", "score": score, "total_questions": total, "correct_count": correct, "incorrect_count": incorrect, "unanswered_count": unanswered, "duration_seconds": payload.duration_seconds, "idempotency_key": key, "completed": True, "answers": reviews}
+    try:
+        return db.table("quiz_attempts").insert(attempt).execute().data[0]
+    except Exception as exc:
+        retry = db.table("quiz_attempts").select("*").eq("user_id", owner).eq("idempotency_key", key).maybe_single().execute().data
+        if retry:
+            return retry
+        raise HTTPException(status_code=500, detail="Quiz submission could not be saved. Please retry the same submission.") from exc
 
 
 @app.post("/analytics/study-event")
