@@ -699,6 +699,11 @@ def record_quiz_attempt(payload: QuizAttemptInput, user: dict = Depends(current_
         answer_key = {row["question_id"]: row for row in key_row["answer_key"]}
         if not questions or len(questions) != len(answer_key) or len(questions) > 50:
             raise ValueError("Question and answer-key counts do not match.")
+        question_ids = {question["question_id"] for question in questions}
+        if len(question_ids) != len(questions):
+            raise ValueError("Quiz question IDs must be unique.")
+        if not set(payload.selected_answers).issubset(question_ids):
+            raise HTTPException(status_code=422, detail="A submitted answer refers to a question that is not in this quiz.")
         reviews = []
         correct = incorrect = unanswered = 0
         for question in questions:
