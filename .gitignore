@@ -38,3 +38,5 @@ __pycache__/
 !**/.env.example
 
 backend/.venv/
+
+backend/.venv/
